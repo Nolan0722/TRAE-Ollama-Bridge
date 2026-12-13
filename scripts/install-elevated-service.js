@@ -1,39 +1,32 @@
 const fs = require('fs');
 const path = require('path');
-const { Service } = require('node-windows');
+function installService(Service, port) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid ELEVATOR_PORT');
+  const svc = new Service({
+    name: 'TRAEBridgeElevator',
+    description: 'Privileged helper to install CA, write hosts, and enable 443->PORT portproxy',
+    script: path.join(__dirname, '..', 'elevated-service.js'),
+    env: [{ name: 'ELEVATOR_PORT', value: String(port) }],
+  });
 
-// Place service wrapper and logs outside the repository to avoid polluting the project
-const programData = process.env.ProgramData || 'C:/ProgramData';
-const targetDir = path.join(programData, 'TRAEBridgeElevator');
-try { fs.mkdirSync(targetDir, { recursive: true }); } catch {}
-try { process.chdir(targetDir); } catch {}
+  svc.on('install', () => svc.start());
+  svc.on('alreadyinstalled', () => svc.stop());
+  svc.on('stop', () => svc.start());
+  svc.on('alreadystopped', () => svc.start());
+  svc.on('start', () => console.log('Service started'));
+  svc.on('error', (error) => {
+    console.error('Service error:', error);
+    process.exitCode = 1;
+  });
+  svc.install();
+}
 
-const scriptPath = path.join(__dirname, '..', 'elevated-service.js');
+if (require.main === module) {
+  require('dotenv').config({ path: path.join(__dirname, '..', '.env'), quiet: true });
+  const targetDir = path.join(process.env.ProgramData || 'C:/ProgramData', 'TRAEBridgeElevator');
+  fs.mkdirSync(targetDir, { recursive: true });
+  process.chdir(targetDir);
+  installService(require('node-windows').Service, Number(process.argv[2] || process.env.ELEVATOR_PORT || 55055));
+}
 
-const svc = new Service({
-  name: 'TRAEBridgeElevator',
-  description: 'Privileged helper to install CA, write hosts, and enable 443->PORT portproxy',
-  script: scriptPath,
-  env: [{ name: 'ELEVATOR_PORT', value: '55055' }],
-  workingDirectory: targetDir,
-});
-
-svc.on('install', () => {
-  console.log('Service installed');
-  svc.start();
-});
-
-svc.on('alreadyinstalled', () => {
-  console.log('Service already installed, restarting...');
-  try { svc.stop(); } catch {}
-});
-
-svc.on('stop', () => {
-  console.log('Service stopped, starting...');
-  svc.start();
-});
-
-svc.on('start', () => console.log('Service started'));
-svc.on('error', (e) => console.error('Service error:', e));
-
-svc.install();
+module.exports = { installService };

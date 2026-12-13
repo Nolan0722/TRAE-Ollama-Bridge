@@ -20,6 +20,9 @@ svc.on('uninstall', () => {
   try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch {}
 });
 
-svc.on('error', (e) => console.error('Service error:', e));
+svc.on('error', (error) => {
+  console.error('Service error:', error);
+  process.exitCode = 1;
+});
 
 svc.uninstall();

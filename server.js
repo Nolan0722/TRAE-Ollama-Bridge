@@ -7,7 +7,8 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const os = require('os');
-const { v4: uuidv4 } = require('uuid');
+const { registerModelRoutes } = require('./models');
+const { elevatorAvailable, runServiceScript, waitForElevator } = require('./service-control');
 const { exec } = require('child_process');
 const forge = require('node-forge');
 require('dotenv').config();
@@ -17,14 +18,12 @@ app.use(express.json({ limit: '2mb' }));
 app.use(cors());
 app.use(morgan('tiny'));
 
-const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
 const PORT = Number(process.env.PORT || 3000);
 const HTTPS_ENABLED = String(process.env.HTTPS_ENABLED || 'false').toLowerCase() === 'true';
 const SSL_CERT_FILE = process.env.SSL_CERT_FILE || '';
 const SSL_KEY_FILE = process.env.SSL_KEY_FILE || '';
 const EXPECTED_API_KEY = process.env.EXPECTED_API_KEY || '';
 const ACCEPT_ANY_API_KEY = String(process.env.ACCEPT_ANY_API_KEY || 'true').toLowerCase() === 'true';
-const STRIP_THINK_TAGS = String(process.env.STRIP_THINK_TAGS || 'false').toLowerCase() === 'true';
 const ELEVATOR_PORT = Number(process.env.ELEVATOR_PORT || 55055);
 
 const DATA_DIR = path.join(__dirname, 'data');
@@ -56,11 +55,6 @@ function readMappings() {
 
 function writeMappings(mappings) {
   fs.writeFileSync(MODELS_FILE, JSON.stringify({ mappings }, null, 2));
-}
-
-function stripThink(content) {
-  if (!STRIP_THINK_TAGS || typeof content !== 'string') return content;
-  return content.replace(/<think>[\s\S]*?<\/think>/g, '');
 }
 
 function authMiddleware(req, res, next) {
@@ -105,163 +99,7 @@ app.delete('/bridge/models/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// Admin: list Ollama models
-app.get('/bridge/ollama/models', async (req, res) => {
-  try {
-    const r = await fetch(`${OLLAMA_BASE_URL}/api/tags`);
-    const j = await r.json();
-    const list = (j.models || []).map(m => ({ name: m.name, size: m.size, modified_at: m.modified_at }));
-    res.json({ models: list });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
-  }
-});
-
-// OpenAI-compatible: GET /v1/models
-app.get('/v1/models', authMiddleware, (req, res) => {
-  const mappings = readMappings();
-  const data = mappings.map(m => ({ id: m.id, object: 'model', owned_by: 'ollama' }));
-  res.json({ object: 'list', data });
-});
-
-// Utility: translate OpenAI Chat payload to Ollama payload
-function toOllamaChatPayload(body) {
-  const { model, messages, temperature, top_p, max_tokens, stop } = body || {};
-  const mappings = readMappings();
-  const mapping = mappings.find(m => m.id === model);
-  const localModel = mapping ? mapping.model : model; // allow direct pass-through if no mapping
-  const options = Object.assign({}, mapping?.options || {}, {
-    temperature: temperature ?? mapping?.options?.temperature,
-    top_p: top_p ?? mapping?.options?.top_p,
-    num_predict: typeof max_tokens === 'number' ? max_tokens : (mapping?.options?.num_predict),
-    stop: stop ?? mapping?.options?.stop,
-  });
-  // remove undefineds
-  Object.keys(options).forEach(k => options[k] === undefined && delete options[k]);
-  return {
-    model: localModel,
-    messages: (messages || []).map(m => ({ role: m.role, content: m.content })),
-    stream: Boolean(body.stream),
-    options,
-  };
-}
-
-// SSE helpers
-function sseHeaders() {
-  return {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  };
-}
-
-function writeSSE(res, payload) {
-  res.write(`data: ${JSON.stringify(payload)}\n\n`);
-}
-
-// OpenAI-compatible: POST /v1/chat/completions
-app.post('/v1/chat/completions', authMiddleware, async (req, res) => {
-  const body = req.body || {};
-  const stream = Boolean(body.stream);
-  const created = Math.floor(Date.now() / 1000);
-  const id = uuidv4().replace(/-/g, '');
-  const modelId = body.model || 'unknown';
-
-  const ollamaPayload = toOllamaChatPayload(body);
-
-  if (stream) {
-    res.set(sseHeaders());
-
-    // Initial frame with role: assistant and empty content
-    writeSSE(res, {
-      id,
-      object: 'chat.completion.chunk',
-      created,
-      model: modelId,
-      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
-    });
-
-    try {
-      const r = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Object.assign({}, ollamaPayload, { stream: true })),
-      });
-
-      if (!r.body) throw new Error('No stream from Ollama');
-      const reader = r.body;
-      reader.on('data', (chunk) => {
-        const lines = chunk.toString().split(/\n/).filter(Boolean);
-        for (const line of lines) {
-          try {
-            const j = JSON.parse(line);
-            const deltaText = stripThink(j?.message?.content || '');
-            if (deltaText) {
-              writeSSE(res, {
-                id,
-                object: 'chat.completion.chunk',
-                created: Math.floor(Date.now() / 1000),
-                model: modelId,
-                choices: [{ index: 0, delta: { content: deltaText }, finish_reason: null }],
-              });
-            }
-            if (j?.done) {
-              // final empty content frame with finish_reason
-              writeSSE(res, {
-                id,
-                object: 'chat.completion.chunk',
-                created: Math.floor(Date.now() / 1000),
-                model: modelId,
-                choices: [{ index: 0, delta: { content: '' }, finish_reason: j.done_reason || 'stop' }],
-              });
-              res.write('data: [DONE]\n\n');
-              res.end();
-            }
-          } catch (e) {
-            // ignore parse errors on partial lines
-          }
-        }
-      });
-      reader.on('end', () => {
-        if (!res.writableEnded) {
-          res.write('data: [DONE]\n\n');
-          res.end();
-        }
-      });
-      reader.on('error', (err) => {
-        if (!res.headersSent) res.status(500);
-        res.end();
-      });
-    } catch (e) {
-      if (!res.headersSent) res.status(500);
-      res.end();
-    }
-    return;
-  }
-
-  // Non-streaming path
-  try {
-    const r = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({}, ollamaPayload, { stream: false })),
-    });
-    const j = await r.json();
-    const text = stripThink(j?.message?.content || '');
-    const finish = j?.done_reason || 'stop';
-    const resp = {
-      id,
-      object: 'chat.completion',
-      created,
-      model: modelId,
-      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: finish }],
-    };
-    res.json(resp);
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
-  }
-});
+registerModelRoutes(app, readMappings, authMiddleware);
 
 // --- Setup helpers ---
 function execAsync(cmd, opts = {}) {
@@ -271,18 +109,6 @@ function execAsync(cmd, opts = {}) {
       resolve({ stdout, stderr });
     });
   });
-}
-
-async function isElevatorAvailable(timeoutMs = 800) {
-  try {
-    const ac = new (global.AbortController || require('abort-controller'))();
-    const t = setTimeout(() => ac.abort(), timeoutMs);
-    const r = await fetch(`http://127.0.0.1:${ELEVATOR_PORT}/health`, { signal: ac.signal });
-    clearTimeout(t);
-    if (!r.ok) return false;
-    const j = await r.json();
-    return Boolean(j && j.ok);
-  } catch { return false; }
 }
 
 async function elevatorApply({ domain, port }) {
@@ -437,17 +263,19 @@ app.post('/bridge/setup/https-hosts', async (req, res) => {
   // Step 2: update .env
   try {
     ensureEnv({ HTTPS_ENABLED: 'true', SSL_CERT_FILE: path.relative(__dirname, certPath).replace(/\\/g,'/'), SSL_KEY_FILE: path.relative(__dirname, keyPath).replace(/\\/g,'/'), PORT: String(PORT) });
-    result.steps.push({ name: 'env', ok: true, detail: '.env 已更新为启用 HTTPS' });
+    result.steps.push({ name: 'env', ok: true, detail: req.socket.encrypted
+      ? '.env 已更新，重启桥接服务后加载新证书'
+      : '当前仍在使用 HTTP。请关闭原终端并重新运行 Start-Bridge.bat，启用 HTTPS 后再连接 TRAE' });
   } catch (e) {
     result.steps.push({ name: 'env', ok: false, detail: '更新 .env 失败', error: String(e) });
   }
 
   // Step 3~5: Elevate once to install CA, write hosts(v4/v6), and enable 443→PORT（优先：转发器；回退：portproxy）
   try {
-    if (await isElevatorAvailable()) {
+    if (await elevatorAvailable(ELEVATOR_PORT)) {
       const ej = await elevatorApply({ domain, port: PORT });
       (ej.steps || []).forEach(s => result.steps.push(s));
-      result.steps.push({ name: 'elevator', ok: true, detail: '已通过零交互服务执行' });
+      result.steps.push({ name: 'elevator', ok: Boolean(ej.ok), detail: ej.error || '已通过零交互服务执行' });
     } else {
       const elev = await runElevatedSetup({ domain, connectPort: PORT, caCertPath: CA_CERT_FILE });
       result.steps.push({ name: 'ca_install', ok: true, detail: '已尝试安装 CA 到受信任根（UAC 一次确认）' });
@@ -463,32 +291,24 @@ app.post('/bridge/setup/https-hosts', async (req, res) => {
   res.json(Object.assign({ certPath, keyPath, port: PORT }, result));
 });
 
-// Install and start the elevator service (requires admin once)
-app.post('/bridge/setup/install-elevated-service', async (req, res) => {
-  try {
-    const psCmd = `Start-Process PowerShell -Verb RunAs -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "node \"${path.join(__dirname, 'scripts', 'install-elevated-service.js').replace(/\\/g,'/')}\""'`;
-    await execAsync(`powershell -Command ${psCmd}`);
-    const ok = await isElevatorAvailable(2000);
-    res.json({ ok, detail: ok ? '服务安装并启动成功' : '服务安装后不可用' });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e.stderr || e.stdout || String(e.err || e) });
-  }
-});
-
-// Uninstall the elevator service and cleanup artifacts
-app.post('/bridge/setup/uninstall-elevated-service', async (req, res) => {
-  try {
-    const psCmd = `Start-Process PowerShell -Verb RunAs -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "node \"${path.join(__dirname, 'scripts', 'uninstall-elevated-service.js').replace(/\\/g,'/')}\""'`;
-    await execAsync(`powershell -Command ${psCmd}`);
-    const ok = await isElevatorAvailable(1000);
-    res.json({ ok: !ok, detail: !ok ? '服务已卸载并清理' : '服务仍在运行或未成功卸载' });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e.stderr || e.stdout || String(e.err || e) });
-  }
-});
+for (const action of ['install', 'uninstall']) {
+  app.post('/bridge/setup/' + action + '-elevated-service', async (req, res) => {
+    const installing = action === 'install';
+    try {
+      await runServiceScript(action, ELEVATOR_PORT);
+      const ok = await waitForElevator(ELEVATOR_PORT, installing);
+      const detail = installing
+        ? (ok ? '服务安装并启动成功' : '服务未就绪，请检查端口 ' + ELEVATOR_PORT + ' 和 daemon 目录中的日志')
+        : (ok ? '服务已卸载并清理' : '服务仍在运行或未成功卸载');
+      res.status(ok ? 200 : 503).json({ ok, detail });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.stderr || error.message });
+    }
+  });
+}
 
 app.get('/bridge/setup/elevated-service-status', async (req, res) => {
-  const ok = await isElevatorAvailable();
+  const ok = await elevatorAvailable(ELEVATOR_PORT);
   res.json({ ok, port: ELEVATOR_PORT });
 });
 
@@ -496,7 +316,7 @@ app.get('/bridge/setup/elevated-service-status', async (req, res) => {
 app.get('/bridge/setup/status', (req, res) => {
   const domain = (req.query && req.query.domain) || 'api.openai.com';
   const status = {
-    https_enabled: HTTPS_ENABLED,
+    https_enabled: Boolean(req.socket.encrypted),
     cert_exists: fs.existsSync(path.join(CERTS_DIR, `${domain}.pem`)),
     key_exists: fs.existsSync(path.join(CERTS_DIR, `${domain}-key.pem`)),
     hosts_contains: readHosts().includes(`127.0.0.1 ${domain}`),
@@ -509,7 +329,7 @@ app.post('/bridge/setup/revoke', async (req, res) => {
   const domain = (req.body && req.body.domain) || 'api.openai.com';
   const result = { steps: [] };
   try {
-    if (await isElevatorAvailable()) {
+    if (await elevatorAvailable(ELEVATOR_PORT)) {
       const ej = await elevatorRevoke({ domain });
       (ej.steps || []).forEach(s => result.steps.push(s));
       result.steps.push({ name: 'elevator', ok: true, detail: '已通过零交互服务撤销' });

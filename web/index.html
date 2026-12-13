@@ -106,7 +106,7 @@
       <div class="col">
         <div class="card">
           <h3 data-i18n="elevator_title">特权桥接服务</h3>
-          <p data-i18n="elevator_desc">自动执行可信 CA 安装、hosts(v4/v6) 配置，以及 443→本地端口转发（内置转发器优先，portproxy 备用）。安装的后台助手将把服务文件写入系统 ProgramData 目录，不污染项目文件夹。</p>
+          <p data-i18n="elevator_desc">自动执行可信 CA 安装、hosts(v4/v6) 配置，以及 443→本地端口转发（内置转发器优先，portproxy 备用）。服务日志可在项目下的 daemon 目录中查看。</p>
           <div class="row">
             <button class="btn" id="installElevator" data-i18n="install_service">注册并启动服务</button>
             <button class="btn secondary" id="uninstallElevator" data-i18n="uninstall_service">卸载服务</button>
@@ -117,8 +117,8 @@
         </div>
 
         <div class="card">
-          <h3 data-i18n="models_title">Ollama 模型列表</h3>
-          <p data-i18n="models_desc">扫描本地 Ollama 模型；点击右侧按钮复制本地模型名称。</p>
+          <h3 data-i18n="models_title">上游模型列表</h3>
+          <p data-i18n="models_desc">从上游服务获取模型，点击右侧按钮复制模型名称。</p>
           <div id="modelsList" class="list"></div>
           <div class="row" style="margin-top:10px">
             <button class="btn secondary" id="refreshModels" data-i18n="refresh_models">刷新列表</button>
@@ -127,7 +127,7 @@
 
         <div class="card">
           <h3 data-i18n="mappings_title">模型映射</h3>
-          <p data-i18n="mappings_desc">将本地 Ollama模型ID 映射到 OpenAI模型形式ID。</p>
+          <p data-i18n="mappings_desc">将上游模型名称映射为客户端使用的模型 ID。</p>
           <div class="row" style="justify-content:flex-end; margin-bottom:8px; gap:8px">
             <button class="btn secondary" id="refreshMappings" data-i18n="refresh_mappings">刷新列表</button>
             <button class="btn" id="addMappingRow" data-i18n="add_mapping">＋ 新增映射</button>
@@ -197,16 +197,16 @@
         toggle_lang: 'English',
         status_btn: '系统状态',
         elevator_title: '特权桥接服务',
-        elevator_desc: '自动执行可信 CA 安装、hosts(v4/v6) 配置，以及 443→本地端口转发（内置转发器优先，portproxy 备用）。安装的后台助手将把服务文件写入系统 ProgramData 目录，不污染项目文件夹。',
+        elevator_desc: '自动执行可信 CA 安装、hosts(v4/v6) 配置，以及 443→本地端口转发（内置转发器优先，portproxy 备用）。服务日志可在项目下的 daemon 目录中查看。',
         install_service: '注册并启动服务',
         uninstall_service: '卸载服务',
         apply_policy: '应用拦截策略',
         revoke_policy: '撤销拦截策略',
-        models_title: 'Ollama 模型列表',
-        models_desc: '扫描本地 Ollama 模型；点击右侧按钮复制本地模型名称。',
+        models_title: '上游模型列表',
+        models_desc: '从上游服务获取模型，点击右侧按钮复制模型名称。',
         refresh_models: '刷新列表',
         mappings_title: '模型映射',
-        mappings_desc: '将本地 Ollama模型ID 映射到 OpenAI模型形式ID。',
+        mappings_desc: '将上游模型名称映射为客户端使用的模型 ID。',
         refresh_mappings: '刷新列表',
         add_mapping: '＋ 新增映射',
         map_id: '映射 ID',
@@ -263,16 +263,16 @@
         toggle_lang: '中文',
         status_btn: 'System Status',
         elevator_title: 'Privileged Bridge Service',
-        elevator_desc: 'Install trusted CA, configure hosts (v4/v6), and set up 443→local port forwarding (forwarder first, portproxy fallback). Files are stored under ProgramData to keep the project folder clean.',
+        elevator_desc: 'Install trusted CA, configure hosts (v4/v6), and set up 443→local port forwarding (forwarder first, portproxy fallback). Service logs are available in the project’s daemon directory.',
         install_service: 'Install & Start Service',
         uninstall_service: 'Uninstall Service',
         apply_policy: 'Apply Intercept Policy',
         revoke_policy: 'Revoke Policy',
-        models_title: 'Ollama Models',
-        models_desc: 'Scan local Ollama models; use the button to copy model names.',
+        models_title: 'Upstream Models',
+        models_desc: 'List models from the configured server and copy their names.',
         refresh_models: 'Refresh',
         mappings_title: 'Model Mappings',
-        mappings_desc: 'Map local Ollama model IDs to OpenAI-style IDs.',
+        mappings_desc: 'Map upstream model names to the IDs used by your client.',
         refresh_mappings: 'Refresh',
         add_mapping: '+ Add Mapping',
         map_id: 'Mapping ID',
@@ -366,7 +366,7 @@
       try {
         const r = await fetch('/bridge/setup/install-elevated-service', { method: 'POST' });
         const j = await r.json();
-        log.textContent += `${j.ok ? '✅' : '❌'} ${j.detail || ''}\n`;
+        log.textContent += `${j.ok ? '✅' : '❌'} ${j.detail || j.error || ''}\n`;
         // 合并运行状态输出
         try {
           const st = await fetchJSON('/bridge/setup/elevated-service-status');
@@ -384,7 +384,7 @@
       try {
         const r = await fetch('/bridge/setup/uninstall-elevated-service', { method: 'POST' });
         const j = await r.json();
-        log.textContent += `${j.ok ? '✅' : '❌'} ${j.detail || ''}\n`;
+        log.textContent += `${j.ok ? '✅' : '❌'} ${j.detail || j.error || ''}\n`;
       } catch (e) {
         log.textContent += '执行异常：' + e + '\n';
       }
@@ -433,7 +433,15 @@
         list.innerHTML = '';
         j.models.forEach(m => {
           const div = document.createElement('div'); div.className = 'item';
-          div.innerHTML = `<div class="meta"><strong>${m.name}</strong><span class="tag">${(m.size/1024/1024).toFixed(1)} MB</span></div>`;
+          const meta = document.createElement('div'); meta.className = 'meta';
+          const name = document.createElement('strong'); name.textContent = m.name;
+          meta.appendChild(name);
+          if (Number.isFinite(m.size)) {
+            const size = document.createElement('span'); size.className = 'tag';
+            size.textContent = (m.size/1024/1024).toFixed(1) + ' MB';
+            meta.appendChild(size);
+          }
+          div.appendChild(meta);
           const btn = document.createElement('button'); btn.className = 'copy'; btn.setAttribute('data-i18n','copy'); btn.textContent = t('copy');
           btn.onclick = () => copyText(m.name);
           div.appendChild(btn);
@@ -564,6 +572,10 @@
         const r = await fetch(endpoint, {
           method: 'POST', headers, body: JSON.stringify(body)
         });
+        if (!r.ok) {
+          const failure = await r.json().catch(() => ({}));
+          throw new Error(failure.error?.message || failure.error || r.statusText);
+        }
         if (stream) {
           const reader = r.body.getReader(); let buf = '';
           const dec = new TextDecoder();
@@ -580,11 +592,17 @@
               if (!part.startsWith('data:')) continue;
               const payload = part.substring(5).trim();
               if (payload === '[DONE]') continue;
-              try {
-                const j = JSON.parse(payload);
-                const delta = j?.choices?.[0]?.delta?.content || '';
-                if (delta) { assistant.content += delta; renderChat(); }
-              } catch {}
+              const j = JSON.parse(payload);
+              if (j.error) {
+                if (!assistant.content) {
+                  const index = chatMsgs.indexOf(assistant);
+                  if (index >= 0) chatMsgs.splice(index, 1);
+                  renderChat();
+                }
+                throw new Error(j.error.message || j.error);
+              }
+              const delta = j?.choices?.[0]?.delta?.content || '';
+              if (delta) { assistant.content += delta; renderChat(); }
             }
           }
         } else {
@@ -593,7 +611,7 @@
           chatMsgs.push({ role:'assistant', content: cont });
           renderChat();
         }
-      } catch (e) { showToast(t('chat_failed')); }
+      } catch (e) { showToast(t('chat_failed') + ' · ' + e.message); }
     }
     function clearChat() { chatMsgs.length = 0; renderChat(); }
 
